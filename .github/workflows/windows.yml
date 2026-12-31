@@ -1,0 +1,86 @@
+name: Versión para Windows
+
+# Arma Libreta.exe, lo prueba y lo publica en "Releases".
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Número de versión (por ejemplo v1.0.0)"
+        required: true
+        default: "v1.0.0"
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Compilar la interfaz
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Armar el ejecutable
+        run: >
+          pyinstaller escritorio.py --onefile --console --noconfirm --name Libreta --icon assets/libreta.ico
+          --add-data "web/dist;web/dist" --collect-submodules uvicorn --collect-submodules app --collect-data tzdata
+          --collect-submodules openpyxl --hidden-import multipart
+      - name: Probar que el ejecutable funciona
+        shell: pwsh
+        run: |
+          $env:LIBRETA_SIN_NAVEGADOR = "1"
+          $env:LIBRETA_PUERTO = "8899"
+          $env:LIBRETA_DB = "$env:RUNNER_TEMP\prueba.sqlite3"
+          $p2 = Start-Process -FilePath dist\Libreta.exe -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP\salida.txt" -RedirectStandardError "$env:RUNNER_TEMP\errores.txt"
+          $ok = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 2
+            try { $s = Invoke-RestMethod http://127.0.0.1:8899/api/salud; $ok = $true; break } catch {}
+          }
+          if (-not $ok) {
+            Get-Content "$env:RUNNER_TEMP\salida.txt" -ErrorAction SilentlyContinue
+            Get-Content "$env:RUNNER_TEMP\errores.txt" -ErrorAction SilentlyContinue
+            Stop-Process -Id $p2.Id -Force -ErrorAction SilentlyContinue
+            throw "El programa no arrancó"
+          }
+          $h = @{ "X-Libreta" = "1" }
+          $s = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+          Invoke-RestMethod http://127.0.0.1:8899/api/registro -Method Post -Headers $h -WebSession $s -ContentType "application/json" -Body '{"negocio":"Prueba","nombre":"Prueba","correo":"p@p.mx","contrasena":"clave-prueba"}'
+          $p = Invoke-RestMethod http://127.0.0.1:8899/api/productos -Method Post -Headers $h -WebSession $s -ContentType "application/json" -Body '{"nombre":"Refresco","precio":20,"costo":13,"existencia":10}'
+          Invoke-RestMethod http://127.0.0.1:8899/api/turnos -Method Post -Headers $h -WebSession $s -ContentType "application/json" -Body '{"fondo":100}'
+          $v = Invoke-RestMethod http://127.0.0.1:8899/api/ventas -Method Post -Headers $h -WebSession $s -ContentType "application/json" -Body ('{"lineas":[{"producto_id":"' + $p.id + '","cantidad":2}],"pagos":{"efectivo":50}}')
+          $mes = (Get-Date).ToString("yyyy-MM")
+          $x = Invoke-WebRequest "http://127.0.0.1:8899/api/reportes/$mes/excel" -WebSession $s -UseBasicParsing
+          $html = Invoke-WebRequest http://127.0.0.1:8899/ -UseBasicParsing
+          Stop-Process -Id $p2.Id -Force -ErrorAction SilentlyContinue
+          if ($v.cambio -ne 10) { throw "La venta no calculó bien el cambio" }
+          if ($x.RawContentLength -lt 2000) { throw "No se generó el Excel" }
+          if ($html.Content -notmatch "Libreta") { throw "No se sirve la interfaz" }
+      - name: Publicar en Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.event.inputs.version || github.ref_name }}
+        run: |
+          sha256sum dist/Libreta.exe | cut -d' ' -f1 > dist/Libreta.exe.sha256
+          NOTAS="Versión para Windows. Descarga Libreta.exe y ábrelo en la computadora de la caja. Windows puede mostrar un aviso porque el programa no está firmado: elige 'Más información' y luego 'Ejecutar de todas formas'."
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            gh release upload "$VERSION" dist/Libreta.exe dist/Libreta.exe.sha256 --clobber
+          else
+            gh release create "$VERSION" dist/Libreta.exe dist/Libreta.exe.sha256 --target "$GITHUB_SHA" --title "Libreta $VERSION" --notes "$NOTAS" --latest
+          fi
